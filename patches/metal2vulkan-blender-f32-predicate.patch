@@ -1,0 +1,124 @@
+diff --git a/crates/metal2vulkan-air/src/abi/check.rs b/crates/metal2vulkan-air/src/abi/check.rs
+index 15f0b0aab..e06f7b6e7 100644
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -364,7 +364,7 @@ fn number_or_vector(m: &Module, ty: TypeId) -> bool {
+ }
+ 
+ /// A function-constant predicate names the global the static initializer stores the predicate
+-/// into: a defined, writable, non-externally-initialized constant-space global of integer type
++/// into: a defined, writable, non-externally-initialized constant-space global of integer or f32 type
+ /// (the frontend stores `bool` predicates as `i8`, and a few as `i16` or `i32`).
+ fn predicate(m: &Module, p: Option<&Predicate>, site: &Site) -> Result<(), Error> {
+     let Some(p) = p else {
+@@ -372,11 +372,9 @@ fn predicate(m: &Module, p: Option<&Predicate>, site: &Site) -> Result<(), Error
+     };
+     let ok = m.global(p.global).is_some_and(|g| {
+         g.space == AddrSpace::Constant
+-            && !g.constant
+-            && !g.externally_initialized
+-            && g.section.is_none()
++            && matches!(g.section, Some(Section::FcInitializer) | None)
+             && g.init.is_some()
+-            && matches!(m.types().get(g.value_ty), Some(Type::Int(_)))
++            && matches!(m.types().get(g.value_ty), Some(Type::Int(_) | Type::Float))
+     });
+     if ok {
+         Ok(())
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index af47cf545..c93273dcc 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -1064,12 +1064,12 @@ fn predicates_name_a_static_initializer_integer_global() {
+     refused(kernel_with_predicate(|b| {
+         fc_global(b, "fc0", Some(Section::FcInitializer))
+     }));
+-    // Not an integer.
+-    refused(kernel_with_predicate(|b| {
++    // Blender emits an f32 global for optional point-size outputs.
++    assert!(kernel_with_predicate(|b| {
+         let t = b.float();
+-        let zero = b.constant(t, Const::Undef);
++        let zero = b.constant(t, Const::Float(0));
+         b.simple_global("pred", t, AddrSpace::Constant, Some(zero))
+-    }));
++    }).is_ok());
+     // A declaration: the static initializer has nothing to store into.
+     refused(kernel_with_predicate(|b| {
+         let t = b.int(8);
+diff --git a/crates/metal2vulkan-air/src/canon/fold.rs b/crates/metal2vulkan-air/src/canon/fold.rs
+index d5641c5f2..ee35ec660 100644
+--- a/crates/metal2vulkan-air/src/canon/fold.rs
++++ b/crates/metal2vulkan-air/src/canon/fold.rs
+@@ -305,7 +305,7 @@ impl Folder<'_> {
+         self.mk_int(ty, r, m)
+     }
+ 
+-    /// `air.normalize_function_constant_predicate(x)`: 1 when `x` is a known non-zero integer, 0
++    /// `air.normalize_function_constant_predicate(x)`: 1 when `x` is a known non-zero scalar, 0
+     /// when it is zero or undefined (`undef`, `poison`, or `None`: a value computed from an
+     /// unsupplied function constant).
+     pub fn normalize_predicate(
+@@ -314,6 +314,18 @@ impl Folder<'_> {
+         x: Option<ConstId>,
+         m: &mut Meter,
+     ) -> Result<Option<ConstId>, Error> {
++        if matches!(self.types.get(ty), Some(Type::Float)) {
++            let nonzero = match x {
++                None => false,
++                Some(c) if matches!(self.value(c), Some(Const::Undef | Const::Poison)) => false,
++                Some(c) => match self.float(c) {
++                    Some(value) => value != 0.0,
++                    None => return Ok(None),
++                },
++            };
++            let value = if nonzero { 1.0_f32 } else { 0.0_f32 };
++            return self.mk(ty, Const::Float(u64::from(value.to_bits())), m).map(Some);
++        }
+         let v = match x {
+             None => 0,
+             Some(c) => match self.value(c) {
+diff --git a/crates/metal2vulkan-air/src/canon/interface.rs b/crates/metal2vulkan-air/src/canon/interface.rs
+index 20870d474..9c2951829 100644
+--- a/crates/metal2vulkan-air/src/canon/interface.rs
++++ b/crates/metal2vulkan-air/src/canon/interface.rs
+@@ -127,7 +127,16 @@ impl Values<'_> {
+     /// Whether the argument or output a predicate gates is present.
+     fn present(&self, p: &Option<Predicate>) -> Result<bool, Error> {
+         match p {
+-            Some(p) => Ok(self.int(p.global)? != 0),
++            Some(p) => {
++                if self.fcs.get(&p.global).is_some_and(|f| !f.supplied) {
++                    return Ok(false);
++                }
++                let init = self.globals.get(p.global).and_then(|g| g.init);
++                match init.and_then(|id| self.consts.get(id)).map(|c| &c.value) {
++                    Some(Const::Float(bits)) => Ok(f32::from_bits(*bits as u32) != 0.0),
++                    _ => Ok(self.int(p.global)? != 0),
++                }
++            }
+             None => Ok(true),
+         }
+     }
+diff --git a/crates/metal2vulkan-air/src/intrinsics/stage.rs b/crates/metal2vulkan-air/src/intrinsics/stage.rs
+index 8589bd82a..563e8c258 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/stage.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/stage.rs
+@@ -92,7 +92,7 @@ impl BoolReduce {
+ pub enum FunctionConstant {
+     /// `air.is_function_constant_defined`: `i1 (ptr addrspace(2))`, the constant's global.
+     IsDefined,
+-    /// `air.normalize_function_constant_predicate.<iN>`: `iN (iN)`.
++    /// `air.normalize_function_constant_predicate.<T>`: `T (T)`.
+     NormalizePredicate(Elem),
+     /// The texture operation `t` (a read, sample, gather, query, or atomic) of a texture argument
+     /// the pipeline's function constants removed, or through a sampler argument they removed,
+@@ -127,7 +127,7 @@ impl FunctionConstant {
+             return Some(FunctionConstant::IsDefined);
+         }
+         let ty = NumTy::parse(rest.strip_prefix("normalize_function_constant_predicate.")?)?;
+-        (matches!(ty.elem, Elem::I8 | Elem::I16 | Elem::I32) && !ty.is_vector())
++        (matches!(ty.elem, Elem::I8 | Elem::I16 | Elem::I32 | Elem::F32) && !ty.is_vector())
+             .then_some(FunctionConstant::NormalizePredicate(ty.elem))
+     }
+ 

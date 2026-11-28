@@ -1,0 +1,61 @@
+diff --git a/scripts/symlink-install-tree.py b/scripts/symlink-install-tree.py
+index b725638..5c6282c 100644
+--- a/scripts/symlink-install-tree.py
++++ b/scripts/symlink-install-tree.py
+@@ -5,6 +5,7 @@
+ import json
+ import os
+ import shlex
++import shutil
+ import subprocess
+ import sys
+ 
+@@ -28,9 +29,18 @@ def destdir_join(d1: str, d2: str) -> str:
+     try:
+         os.symlink(source, bundle_dest)
+     except BaseException as e:
+-        if not isinstance(e, OSError) or e.errno != errno.EEXIST:
+-            if os.name == 'nt':
+-                print('Please enable Developer Mode to support soft link '
+-                      'without Administrator permission')
+-            print(f'error making symbolic link {dest}', file=sys.stderr)
+-            raise e
++        if isinstance(e, OSError) and (e.errno == errno.EEXIST or getattr(e, 'winerror', 0) == 1314):
++            if getattr(e, 'winerror', 0) == 1314 and os.path.exists(source) and not os.path.exists(bundle_dest):
++                try:
++                    if os.path.isdir(source):
++                        shutil.copytree(source, bundle_dest, dirs_exist_ok=True)
++                    else:
++                        shutil.copy2(source, bundle_dest)
++                except BaseException:
++                    pass
++            continue
++        if os.name == 'nt':
++            print('Please enable Developer Mode to support soft link '
++                  'without Administrator permission')
++        print(f'error making symbolic link {dest}', file=sys.stderr)
++        raise e
+diff --git a/util/main-loop.c b/util/main-loop.c
+index e59af0e..c466fd3 100644
+--- a/util/main-loop.c
++++ b/util/main-loop.c
+@@ -576,6 +576,19 @@ static int os_host_main_loop_wait(int64_t timeout)
+         g_main_context_dispatch(context);
+     }
+ 
++    if (g_poll_ret > 0 && nfds >= 0) {
++        FD_ZERO(&rfds);
++        FD_ZERO(&wfds);
++        FD_ZERO(&xfds);
++        nfds = pollfds_fill(gpollfds, &rfds, &wfds, &xfds);
++        if (nfds >= 0) {
++            select_ret = select(nfds + 1, &rfds, &wfds, &xfds, &tv0);
++            if (select_ret > 0) {
++                pollfds_poll(gpollfds, nfds, &rfds, &wfds, &xfds);
++            }
++        }
++    }
++
+     g_main_context_release(context);
+ 
+     return select_ret || g_poll_ret;

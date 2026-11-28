@@ -1,0 +1,727 @@
+diff --git a/crates/reims-vgpu-graphics/Cargo.toml b/crates/reims-vgpu-graphics/Cargo.toml
+index 61aecfa23..edbdffe57 100644
+--- a/crates/reims-vgpu-graphics/Cargo.toml
++++ b/crates/reims-vgpu-graphics/Cargo.toml
+@@ -30,6 +30,8 @@ windows-sys = { workspace = true, features = [
+     "Win32_System_Memory",
+     "Win32_System_Performance",
+     "Win32_System_Threading",
++    "Win32_UI_WindowsAndMessaging",
++    "Win32_Foundation",
+ ] }
+ 
+ # On Windows, the tests: the process's peak working set.
+diff --git a/crates/reims-vgpu-graphics/src/control.rs b/crates/reims-vgpu-graphics/src/control.rs
+index d8fa8eb0e..d3790b38e 100644
+--- a/crates/reims-vgpu-graphics/src/control.rs
++++ b/crates/reims-vgpu-graphics/src/control.rs
+@@ -377,6 +377,7 @@ pub(crate) fn complete(seqno: u64, status: u32) -> Vec<u8> {
+ /// its mode. The guest is told each display's mode from now on (`device`'s refresh).
+ fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
+     let seen = shared.displays_seen();
++    let count = shared.display_count();
+     let mut bytes = RgfxMsgHeader {
+         r#type: RGFX_EVT_DISPLAYS,
+         size: 0,
+@@ -388,11 +389,12 @@ fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
+     for (id, display) in (0..seen).zip(shared.displays.iter()) {
+         let mode = shared.offered_mode(display);
+         display.state.lock().told = Some(mode);
++        let modes = crate::display::offered_modes_in_room(mode, count);
+         let entry = RgfxDisplayEntry {
+             id,
+             connected: 1,
+             preferred_mode: 0,
+-            mode_count: 1,
++            mode_count: u32::try_from(modes.len()).unwrap_or(1),
+         };
+         bytes.extend_from_slice(entry.as_bytes());
+         if shared.driver_took(RGFX_FEATURE_DISPLAY_SCALE) {
+@@ -402,12 +404,14 @@ fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
+             };
+             bytes.extend_from_slice(scale.as_bytes());
+         }
+-        let mode = RgfxModeEntry {
+-            width: mode.width,
+-            height: mode.height,
+-            refresh_mhz: mode.refresh_mhz,
+-        };
+-        bytes.extend_from_slice(mode.as_bytes());
++        for m in modes {
++            let mode = RgfxModeEntry {
++                width: m.width,
++                height: m.height,
++                refresh_mhz: m.refresh_mhz,
++            };
++            bytes.extend_from_slice(mode.as_bytes());
++        }
+     }
+     bytes.resize(bytes.len().next_multiple_of(8), 0);
+     set_size(&mut bytes);
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 00da02ec3..e11cc671b 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2728,6 +2728,14 @@ impl Shared {
+         }
+         let epoch = self.epoch.load(Ordering::Acquire);
+         let mut pointer = self.pointer.lock();
++        log::debug!(
++            "the guest places display {} at ({}, {}) to ({}, {})",
++            command.display,
++            command.min_x,
++            command.min_y,
++            command.max_x,
++            command.max_y
++        );
+         if let Some(slot) = pointer.at(epoch).bounds.get_mut(command.display as usize) {
+             *slot = Bounds::of(command);
+         }
+@@ -2757,6 +2765,9 @@ impl Shared {
+     /// The displays' places in the desktop: a display's where the guest gave its rectangle and
+     /// it has a scanout.
+     fn places(sizes: &[Option<(u32, u32)>], bounds: &[Option<Bounds>]) -> Vec<Option<Place>> {
++        if let Some(places) = host_order_places(sizes) {
++            return places;
++        }
+         sizes
+             .iter()
+             .zip(bounds)
+@@ -5475,6 +5486,233 @@ fn lock_ring(ring: &Mutex<Producer>, wait: bool) -> Option<MutexGuard<'_, Produc
+     }
+ }
+ 
++/// The host's left-to-right order of the guest's displays. Given: the env var
++/// `REIMS_VGPU_DISPLAY_ORDER`, else the file `display-order.txt` in reims-ctl's data directory,
++/// as display ids such as `1 0 2`, read once. Else, on Windows, the order the displays' own
++/// windows ("Reims vGPU", "Reims vGPU (port N)") sit in on the host's desktop, left to right by
++/// their centres, read again a few times a second: moving a window to another screen moves its
++/// display in the row.
++fn host_display_order() -> Option<Vec<usize>> {
++    static GIVEN: OnceLock<Option<Vec<usize>>> = OnceLock::new();
++    let given = GIVEN.get_or_init(|| {
++        if cfg!(test) {
++            return None;
++        }
++        let text = std::env::var("REIMS_VGPU_DISPLAY_ORDER").ok().or_else(|| {
++            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
++            let path =
++                std::path::Path::new(&home).join(".local/share/reims-ctl/display-order.txt");
++            std::fs::read_to_string(path).ok()
++        })?;
++        let order: Vec<usize> = text
++            .split(|c: char| c == ',' || c.is_whitespace())
++            .filter(|s| !s.is_empty())
++            .map(str::parse)
++            .collect::<Result<_, _>>()
++            .ok()?;
++        log::info!("the pointer crosses the displays in the given order {order:?}");
++        (!order.is_empty()).then_some(order)
++    });
++    if let Some(order) = given {
++        return Some(order.clone());
++    }
++    if cfg!(test) {
++        return None;
++    }
++    host_windows::order()
++}
++
++/// The displays' windows' order on the host's desktop (Windows only).
++#[cfg(windows)]
++mod host_windows {
++    use std::sync::Mutex;
++    use std::time::{Duration, Instant};
++    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
++    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
++    use windows_sys::Win32::UI::WindowsAndMessaging::{
++        EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
++        IsWindowVisible,
++    };
++
++    /// How long one reading of the windows' places holds.
++    const FRESH: Duration = Duration::from_millis(300);
++
++    #[allow(clippy::type_complexity)]
++    static LAST: Mutex<Option<(Instant, Option<Vec<usize>>)>> = Mutex::new(None);
++
++    pub(super) fn order() -> Option<Vec<usize>> {
++        let mut last = LAST.lock().ok()?;
++        if let Some((at, order)) = last.as_ref() {
++            if at.elapsed() < FRESH {
++                return order.clone();
++            }
++        }
++        let order = read();
++        let changed = last.as_ref().is_none_or(|(_, old)| *old != order);
++        if changed {
++            log::info!(
++                "the pointer crosses the displays in their windows' order on the host {order:?}"
++            );
++        }
++        *last = Some((Instant::now(), order.clone()));
++        order
++    }
++
++    /// The process's visible display windows, left to right by their centres.
++    fn read() -> Option<Vec<usize>> {
++        let mut found: Vec<(usize, i64)> = Vec::new();
++        // SAFETY: the callback runs within the call, `lparam` the live `found`.
++        unsafe { EnumWindows(Some(each), &mut found as *mut _ as LPARAM) };
++        found.sort_by_key(|&(id, x)| (x, id));
++        let order: Vec<usize> = found.iter().map(|&(id, _)| id).collect();
++        let mut ids = order.clone();
++        ids.sort_unstable();
++        ids.dedup();
++        (order.len() > 1 && ids.len() == order.len()).then_some(order)
++    }
++
++    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> i32 {
++        // SAFETY: as `read` gave it.
++        let found = unsafe { &mut *(lparam as *mut Vec<(usize, i64)>) };
++        let mut pid = 0u32;
++        // SAFETY: plain Win32 calls on a window EnumWindows gave.
++        unsafe {
++            GetWindowThreadProcessId(hwnd, &mut pid);
++            if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
++                return 1;
++            }
++            let mut text = [0u16; 128];
++            let n = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
++            let title = String::from_utf16_lossy(&text[..n.max(0) as usize]);
++            let Some(id) = super::display_of_title(&title) else {
++                return 1;
++            };
++            let mut rect: RECT = std::mem::zeroed();
++            if GetWindowRect(hwnd, &mut rect) == 0 {
++                return 1;
++            }
++            found.push((id, (i64::from(rect.left) + i64::from(rect.right)) / 2));
++        }
++        1
++    }
++}
++
++#[cfg(not(windows))]
++mod host_windows {
++    pub(super) fn order() -> Option<Vec<usize>> {
++        None
++    }
++}
++
++/// The display a window's title names: "Reims vGPU" is display 0, "Reims vGPU (port N)" N.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn display_of_title(title: &str) -> Option<usize> {
++    let rest = title.strip_prefix("Reims vGPU")?;
++    // The window adds what capture is on after an em dash ("Reims vGPU — click to capture input").
++    let rest = rest.split(" \u{2014} ").next().unwrap_or(rest);
++    if rest.is_empty() {
++        return Some(0);
++    }
++    rest.strip_prefix(" (port ")?.strip_suffix(')')?.parse().ok()
++}
++
++/// The displays laid out in a row in the host's order ([`host_display_order`]), one point a
++/// scanout pixel, each centred on the row's height, in place of the guest's own arrangement:
++/// the pointer then crosses to the display whose window sits beside it on the host's desk.
++/// `None` where no order is given or a display it names has no scanout.
++fn host_order_places(sizes: &[Option<(u32, u32)>]) -> Option<Vec<Option<Place>>> {
++    // Only the displays the guest sees, with a scanout: a window of one it lost stays out.
++    let order: Vec<usize> = host_display_order()?
++        .into_iter()
++        .filter(|&id| sizes.get(id).copied().flatten().is_some())
++        .collect();
++    if order.len() < 2 {
++        return None;
++    }
++    host_order_places_in(&order, sizes)
++}
++
++fn host_order_places_in(order: &[usize], sizes: &[Option<(u32, u32)>]) -> Option<Vec<Option<Place>>> {
++    let mut seen = vec![false; sizes.len()];
++    let mut row = Vec::with_capacity(order.len());
++    for &id in order {
++        let pixels = (*sizes.get(id)?)?;
++        if std::mem::replace(&mut seen[id], true) {
++            return None;
++        }
++        row.push((id, pixels));
++    }
++    let tallest = row.iter().map(|(_, p)| p.1).max()?;
++    let mut places = vec![None; sizes.len()];
++    let mut x = 0.0;
++    for (id, pixels) in row {
++        let (w, h) = (f64::from(pixels.0), f64::from(pixels.1));
++        let y = ((f64::from(tallest) - h) / 2.0).floor();
++        places[id] = Some(Place {
++            bounds: Bounds {
++                min: (x, y),
++                max: (x + w, y + h),
++            },
++            pixels,
++        });
++        x += w;
++    }
++    Some(places)
++}
++
++#[cfg(test)]
++mod host_order_tests {
++    use super::*;
++
++    /// `1 0 2` puts display 1 left of 0 and 2 right of it; the pointer crosses that way
++    #[test]
++    fn the_host_order_lays_the_displays_in_a_row() {
++        let sizes = [Some((3616, 2040)), Some((2560, 1440)), Some((2496, 1406))];
++        let places = host_order_places_in(&[1, 0, 2], &sizes).unwrap();
++        let b = |i: usize| places[i].unwrap().bounds;
++        assert_eq!(b(1).min.0, 0.0);
++        assert_eq!(b(0).min.0, 2560.0);
++        assert_eq!(b(2).min.0, 2560.0 + 3616.0);
++        let mid = (b(0).min.1 + b(0).max.1) / 2.0;
++        let (right, _) = desktop::step(&places, 0, (b(0).max.0 - 0.5, mid), (b(0).max.0 + 1.0, mid)).unwrap();
++        assert_eq!(right, 2);
++        let (left, _) = desktop::step(&places, 0, (b(0).min.0 + 0.5, mid), (b(0).min.0 - 1.0, mid)).unwrap();
++        assert_eq!(left, 1);
++        assert!(host_order_places_in(&[1, 1, 2], &sizes).is_none());
++        assert!(host_order_places_in(&[0, 3], &sizes).is_none());
++    }
++
++    /// A tall portrait display left of the main one still takes the pointer going left
++    #[test]
++    fn a_tall_display_on_the_left_takes_the_pointer() {
++        let sizes = [Some((3616, 2040)), Some((2560, 2880)), Some((2496, 1664))];
++        let places = host_order_places_in(&[1, 0, 2], &sizes).unwrap();
++        let b = |i: usize| places[i].unwrap().bounds;
++        for y in [b(0).min.1 + 0.5, (b(0).min.1 + b(0).max.1) / 2.0, b(0).max.1 - 0.5] {
++            let (left, _) =
++                desktop::step(&places, 0, (b(0).min.0 + 0.5, y), (b(0).min.0 - 1.0, y)).unwrap();
++            assert_eq!(left, 1);
++        }
++        let mid = (b(0).min.1 + b(0).max.1) / 2.0;
++        let (right, _) =
++            desktop::step(&places, 0, (b(0).max.0 - 0.5, mid), (b(0).max.0 + 1.0, mid)).unwrap();
++        assert_eq!(right, 2);
++    }
++
++    #[test]
++    fn a_window_s_title_names_its_display() {
++        assert_eq!(display_of_title("Reims vGPU"), Some(0));
++        assert_eq!(display_of_title("Reims vGPU (port 2)"), Some(2));
++        assert_eq!(display_of_title("Reims vGPU - x"), None);
++        assert_eq!(display_of_title("Reims vGPU \u{2014} click to capture input"), Some(0));
++        assert_eq!(
++            display_of_title("Reims vGPU (port 1) \u{2014} input captured (press Ctrl+Alt+Win to release)"),
++            Some(1)
++        );
++        assert_eq!(display_of_title("MacVM Studio"), None);
++    }
++}
++
+ /// The centre of pixel `at` of a window's `mode`, as a place over a scanout of `pixels`: the
+ /// window's mode is the scanout's but while the two change.
+ fn pixel_centre(at: (u16, u16), mode: (u16, u16), pixels: (u32, u32)) -> (f64, f64) {
+diff --git a/crates/reims-vgpu-graphics/src/device/tests.rs b/crates/reims-vgpu-graphics/src/device/tests.rs
+index b9f16b59b..99a243ff6 100644
+--- a/crates/reims-vgpu-graphics/src/device/tests.rs
++++ b/crates/reims-vgpu-graphics/src/device/tests.rs
+@@ -683,7 +683,30 @@ fn the_registers_read_as_the_wire_says() {
+     assert_eq!(read(RGFX_REG_STATUS), 0);
+ }
+ 
+-/// `GET_DISPLAYS` answers display 0, connected, with the screen's mode as its one, preferred
++/// Each display a `DISPLAYS` answer's words (after its header) list, as its id, connected,
++/// preferred and its first, preferred mode: the screen's own mode leads the list, the scaled
++/// HiDPI tiers (`display::offered_modes_in_room`) follow it. No display scales here.
++fn first_modes(words: &[u32]) -> Vec<[u32; 6]> {
++    let mut at = 1;
++    let mut listed = Vec::new();
++    for _ in 0..words[0] {
++        let count = words[at + 3] as usize;
++        assert!(count >= 1, "each display lists a mode");
++        listed.push([
++            words[at],
++            words[at + 1],
++            words[at + 2],
++            words[at + 4],
++            words[at + 5],
++            words[at + 6],
++        ]);
++        at += 4 + 3 * count;
++    }
++    assert_eq!(words[at..].iter().filter(|&&w| w != 0).count(), 0, "padding only");
++    listed
++}
++
++/// `GET_DISPLAYS` answers display 0, connected, with the screen's mode as its first, preferred
+ /// mode; the interrupt is raised only where the guest armed the ring, and clears `armed`
+ #[test]
+ fn get_displays_answers_the_screen_s_mode() {
+@@ -691,17 +714,17 @@ fn get_displays_answers_the_screen_s_mode() {
+     rig.start();
+     let seqno = rig.send(get_displays());
+     let bytes = rig.event().unwrap();
+-    assert_eq!(bytes.len(), 48);
++    assert_eq!(bytes.len() % 8, 0);
+     let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
+     assert_eq!(
+-        (header.r#type, header.size, header.seqno),
+-        (RGFX_EVT_DISPLAYS, 48, seqno)
++        (header.r#type, header.size as usize, header.seqno),
++        (RGFX_EVT_DISPLAYS, bytes.len(), seqno)
+     );
+     let words: Vec<u32> = bytes[16..]
+         .chunks(4)
+         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+         .collect();
+-    assert_eq!(words, [1, 0, 1, 0, 1, 1280, 800, NEVER_MHZ]);
++    assert_eq!(first_modes(&words), [[0, 1, 0, 1280, 800, NEVER_MHZ]]);
+     assert_eq!(rig.interrupts.load(Ordering::SeqCst), 0, "not armed");
+     rig.arm();
+     rig.send(get_displays());
+@@ -735,14 +758,17 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
+     let bytes = rig.event().unwrap();
+     let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
+     assert_eq!(
+-        (header.r#type, header.size, header.seqno),
+-        (RGFX_EVT_DISPLAYS, 56, seqno)
++        (header.r#type, header.size as usize, header.seqno),
++        (RGFX_EVT_DISPLAYS, bytes.len(), seqno)
+     );
+     let words: Vec<u32> = bytes[16..56]
+         .chunks(4)
+         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+         .collect();
+-    assert_eq!(words, [1, 0, 1, 0, 1, 240, 0, 1280, 800, NEVER_MHZ]);
++    // The first, preferred mode: the scaled HiDPI tiers follow it.
++    assert_eq!(words[..4], [1, 0, 1, 0]);
++    assert!(words[4] >= 1);
++    assert_eq!(words[5..], [240, 0, 1280, 800, NEVER_MHZ]);
+ }
+ 
+ /// A post whose guest took the record and armed the ring again before the post cleared `armed`
+diff --git a/crates/reims-vgpu-graphics/src/device/tests/displays.rs b/crates/reims-vgpu-graphics/src/device/tests/displays.rs
+index 7b5107ec1..be76e0195 100644
+--- a/crates/reims-vgpu-graphics/src/device/tests/displays.rs
++++ b/crates/reims-vgpu-graphics/src/device/tests/displays.rs
+@@ -191,8 +191,10 @@ fn a_guest_that_did_not_take_multi_display_sees_display_0_alone() {
+     rig.start();
+     rig.send(get_displays());
+     let bytes = rig.event().unwrap();
+-    assert_eq!(bytes.len(), 48);
+-    assert_eq!(words(&bytes), [1, 0, 1, 0, 1, 1280, 800, NEVER_MHZ]);
++    assert_eq!(
++        first_modes(&words(&bytes)),
++        [[0, 1, 0, 1280, 800, NEVER_MHZ]]
++    );
+     let room = scanout_room(3);
+     let image = RGFX_ALLOCATIONS_OFFSET + 0x1000;
+     rig.region().write(image, &[0, 0, 0, 255]);
+@@ -263,12 +265,12 @@ fn a_guest_that_took_multi_display_is_told_every_display_s_own_mode() {
+     rig.start();
+     rig.send(get_displays());
+     let bytes = rig.event().unwrap();
+-    assert_eq!(bytes.len(), 104);
+     assert_eq!(
+-        words(&bytes),
++        first_modes(&words(&bytes)),
+         [
+-            3, 0, 1, 0, 1, 1280, 800, NEVER_MHZ, 1, 1, 0, 1, 1920, 1080, 60_000, 2, 1, 0, 1, 2560,
+-            1440, NEVER_MHZ
++            [0, 1, 0, 1280, 800, NEVER_MHZ],
++            [1, 1, 0, 1920, 1080, 60_000],
++            [2, 1, 0, 2560, 1440, NEVER_MHZ]
+         ]
+     );
+ }
+@@ -370,23 +372,23 @@ fn a_display_offers_the_largest_mode_its_room_holds() {
+     *one.mode.lock() = eight_k;
+     one.start();
+     one.send(get_displays());
+-    assert_eq!(words(&one.event().unwrap())[5..8], [7680, 4320, NEVER_MHZ]);
++    assert_eq!(first_modes(&words(&one.event().unwrap()))[0][3..], [7680, 4320, NEVER_MHZ]);
+ 
+     let mut four = Rig::of_displays(4);
+     *four.mode.lock() = eight_k;
+     *four.more[0].0.lock() = eight_k;
+     four.start();
+     four.send(get_displays());
+-    assert_eq!(words(&four.event().unwrap())[5..8], [3840, 2160, NEVER_MHZ]);
++    assert_eq!(first_modes(&words(&four.event().unwrap()))[0][3..], [3840, 2160, NEVER_MHZ]);
+ 
+     let mut four = Rig::of_displays(4);
+     *four.more[0].0.lock() = eight_k;
+     take_multi_display(&four);
+     four.start();
+     four.send(get_displays());
+-    let words = words(&four.event().unwrap());
+-    assert_eq!(words[5..8], [1280, 800, NEVER_MHZ]);
+-    assert_eq!(words[12..15], [3840, 2160, NEVER_MHZ]);
++    let listed = first_modes(&words(&four.event().unwrap()));
++    assert_eq!(listed[0][3..], [1280, 800, NEVER_MHZ]);
++    assert_eq!(listed[1][3..], [3840, 2160, NEVER_MHZ]);
+ }
+ 
+ /// Each display's `VBLANK`s and `DISPLAY_CHANGED` carry its id, its `VBLANK`s on while the guest
+diff --git a/crates/reims-vgpu-graphics/src/device/tests/peer_wire2.trace b/crates/reims-vgpu-graphics/src/device/tests/peer_wire2.trace
+index 9510cba9c..ee59c7ad3 100644
+--- a/crates/reims-vgpu-graphics/src/device/tests/peer_wire2.trace
++++ b/crates/reims-vgpu-graphics/src/device/tests/peer_wire2.trace
+@@ -15,7 +15,7 @@ arm ring0 recheck empty
+ post ring0 GET_DISPLAYS seqno=1 size=16
+ write DOORBELL = 0x0
+ interrupt 0
+-take ring0 DISPLAYS seqno=1 size=48 0x1 0x1 0x50000000001 0x100000320
++take ring0 DISPLAYS seqno=1 size=400 0x1 0x1 0x5000000001e 0x100000320 0x4b000000780 0x6a000000001 0x100000424 0x3e800000640 0x60000000001 0x1000003c0 0x384000005a0 0x4b000000001 0x1000002ee 0x2d000000480 0x46000000001 0x1000002bc 0x29400000420 0x40000000001 0x100000280 0xc8000001400 0x118000000001 0x100000af0 0xa0000001000 0xf0000000001 0x100000960 0x8c000000e00 0xd8000000001 0x100000870 0x83400000d20 0xc8000000001 0x1000007d0 0x78000000c00 0xbd000000001 0x100000762 0x70800000b40 0xa8000000001 0x100000690 0x64000000a00 0x9e000000001 0x10000062c 0x5a000000900 0x87000000001 0x100000546 0x50000000800 0x70000000001 0x100000460 0x41a00000690 0x1
+ arm ring0 recheck empty
+ post ring0 0x7777 seqno=2 size=24 0x0
+ write DOORBELL = 0x0
+@@ -23,7 +23,7 @@ interrupt 0
+ take ring0 COMPLETE seqno=2 size=24 0x1
+ arm ring0 recheck empty
+ header ring0.submit +0x00=0x28 +0x40=0x28 +0x80=0x1
+-header ring0.complete +0x00=0x48 +0x40=0x48 +0xc0=0x1
++header ring0.complete +0x00=0x1a8 +0x40=0x1a8 +0xc0=0x1
+ header queue.submit
+ header queue.complete
+ post ring0 BLOCK_GRANT seqno=3 size=40 0x7 0x8400000 0x10100
+@@ -37,7 +37,7 @@ take ring0 COMPLETE seqno=5 size=24 0x0
+ arm ring0 recheck empty
+ arm queueA recheck empty
+ header ring0.submit +0x00=0xb0 +0x40=0xb0 +0x80=0x1
+-header ring0.complete +0x00=0x60 +0x40=0x60 +0xc0=0x1
++header ring0.complete +0x00=0x1c0 +0x40=0x1c0 +0xc0=0x1
+ header queue.submit +0x80=0x1
+ header queue.complete +0xc0=0x1
+ post queueA COMMAND_BUFFER seqno=1 size=40 0x70000000001 0x100 0x0
+@@ -53,7 +53,7 @@ take queueA CB_COMPLETE seqno=2 size=48 0x101 0x0 0x0 0x0
+ take queueA CB_COMPLETE seqno=3 size=48 0x102 0x0 0x0 0x0
+ arm queueA recheck empty
+ header ring0.submit +0x00=0xb0 +0x40=0xb0 +0x80=0x1
+-header ring0.complete +0x00=0x60 +0x40=0x60 +0xc0=0x1
++header ring0.complete +0x00=0x1c0 +0x40=0x1c0 +0xc0=0x1
+ header queue.submit +0x00=0x78 +0x40=0x78 +0x80=0x1
+ header queue.complete +0x00=0x90 +0x08=0x3 +0x40=0x90 +0xc0=0x1
+ post ring0 OBJECT_DESTROY seqno=6 size=24 0x70000000001
+@@ -61,10 +61,10 @@ write DOORBELL = 0x0
+ post ring0 GET_DISPLAYS seqno=7 size=16
+ write DOORBELL = 0x0
+ interrupt 0
+-take ring0 DISPLAYS seqno=7 size=48 0x1 0x1 0x50000000001 0x100000320
++take ring0 DISPLAYS seqno=7 size=400 0x1 0x1 0x5000000001e 0x100000320 0x4b000000780 0x6a000000001 0x100000424 0x3e800000640 0x60000000001 0x1000003c0 0x384000005a0 0x4b000000001 0x1000002ee 0x2d000000480 0x46000000001 0x1000002bc 0x29400000420 0x40000000001 0x100000280 0xc8000001400 0x118000000001 0x100000af0 0xa0000001000 0xf0000000001 0x100000960 0x8c000000e00 0xd8000000001 0x100000870 0x83400000d20 0xc8000000001 0x1000007d0 0x78000000c00 0xbd000000001 0x100000762 0x70800000b40 0xa8000000001 0x100000690 0x64000000a00 0x9e000000001 0x10000062c 0x5a000000900 0x87000000001 0x100000546 0x50000000800 0x70000000001 0x100000460 0x41a00000690 0x1
+ arm ring0 recheck empty
+ header ring0.submit +0x00=0xd8 +0x40=0xd8 +0x80=0x1
+-header ring0.complete +0x00=0x90 +0x40=0x90 +0xc0=0x1
++header ring0.complete +0x00=0x350 +0x40=0x350 +0xc0=0x1
+ header queue.submit +0x00=0x78 +0x40=0x78 +0x80=0x1
+ header queue.complete +0x00=0x90 +0x08=0x3 +0x40=0x90 +0xc0=0x1
+ post ring0 QUEUE_CREATE seqno=8 size=56 0x70000000002 0x8400000 0x8500000 0x1000000010000 0x300000002
+@@ -74,7 +74,7 @@ take ring0 COMPLETE seqno=8 size=24 0x0
+ arm ring0 recheck empty
+ arm queueB recheck empty
+ header ring0.submit +0x00=0x110 +0x40=0x110 +0x80=0x1
+-header ring0.complete +0x00=0xa8 +0x40=0xa8 +0xc0=0x1
++header ring0.complete +0x00=0x368 +0x40=0x368 +0xc0=0x1
+ header queue.submit +0x80=0x1
+ header queue.complete +0xc0=0x1
+ post queueB COMMAND_BUFFER seqno=1 size=40 0x70000000002 0x200 0x0
+@@ -83,7 +83,7 @@ interrupt 3
+ take queueB CB_COMPLETE seqno=1 size=48 0x200 0x0 0x0 0x0
+ arm queueB recheck empty
+ header ring0.submit +0x00=0x110 +0x40=0x110 +0x80=0x1
+-header ring0.complete +0x00=0xa8 +0x40=0xa8 +0xc0=0x1
++header ring0.complete +0x00=0x368 +0x40=0x368 +0xc0=0x1
+ header queue.submit +0x00=0x28 +0x40=0x28 +0x80=0x1
+ header queue.complete +0x00=0x30 +0x08=0x1 +0x40=0x30 +0xc0=0x1
+ post ring0 CONTEXT_CLOSE seqno=9 size=24 0x7
+@@ -92,7 +92,7 @@ interrupt 0
+ take ring0 COMPLETE seqno=9 size=24 0x0
+ arm ring0 recheck empty
+ header ring0.submit +0x00=0x128 +0x40=0x128 +0x80=0x1
+-header ring0.complete +0x00=0xc0 +0x40=0xc0 +0xc0=0x1
++header ring0.complete +0x00=0x380 +0x40=0x380 +0xc0=0x1
+ header queue.submit +0x00=0x28 +0x40=0x28 +0x80=0x1
+ header queue.complete +0x00=0x30 +0x08=0x1 +0x40=0x30 +0xc0=0x1
+ write STATUS = 0x0
+diff --git a/crates/reims-vgpu-graphics/src/display.rs b/crates/reims-vgpu-graphics/src/display.rs
+index d9d528084..0b4faebe0 100644
+--- a/crates/reims-vgpu-graphics/src/display.rs
++++ b/crates/reims-vgpu-graphics/src/display.rs
+@@ -98,6 +98,78 @@ pub fn offered_in_room(mode: Mode, count: u32) -> Mode {
+     }
+ }
+ 
++/// The full set of HiDPI and native modes a display whose primary offered mode is `primary`
++/// offers its guest on a device of `count` displays (`GET_DISPLAYS`), with `primary` first
++/// (`preferred_mode: 0`), followed by aspect-ratio-matched scaled HiDPI backing resolutions and
++/// standard Retina tiers that fit the display's scanout room (`scanout_room(count)`), each a
++/// multiple of 16 pixels wide and an even number high (`RgfxMode::hiDpi`).
++pub fn offered_modes_in_room(primary: Mode, count: u32) -> Vec<Mode> {
++    let room = scanout_room(count);
++    let mut modes = vec![primary];
++    let (pw, ph) = (
++        u64::from(primary.width.max(16)),
++        u64::from(primary.height.max(2)),
++    );
++    let mut try_add = |w: u64, h: u64| {
++        let w = w & !15;
++        let h = h & !1;
++        if w < 1024 || h < 640 {
++            return;
++        }
++        let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else {
++            return;
++        };
++        if laid_out(width, height) > room {
++            return;
++        }
++        if !modes
++            .iter()
++            .any(|m| m.width == width && m.height == height)
++        {
++            modes.push(Mode {
++                width,
++                height,
++                ..primary
++            });
++        }
++    };
++    // Scaled tiers along the display's own aspect ratio (both upscaled Retina backing modes for
++    // <4K monitors and intermediate scaled HiDPI tiers down to 50%), so every monitor gets crisp
++    // proportional HiDPI choices in macOS System Settings -> Displays.
++    for &(num, den) in &[
++        (3u64, 2u64),
++        (4, 3),
++        (5, 4),
++        (6, 5),
++        (9, 8),
++        (1, 1),
++        (15, 16),
++        (9, 10),
++        (7, 8),
++        (5, 6),
++        (4, 5),
++        (3, 4),
++        (2, 3),
++        (5, 8),
++        (3, 5),
++        (9, 16),
++        (1, 2),
++    ] {
++        let w = (pw * num / den) & !15;
++        let h = (w * ph / pw) & !1;
++        try_add(w, h);
++    }
++    // Common exact widths projected to the display's aspect ratio.
++    for &w in &[
++        5120u64, 4480, 4096, 3840, 3584, 3456, 3360, 3200, 3072, 3024, 2880, 2688, 2560, 2528,
++        2304, 2160, 2048, 1920, 1792, 1680, 1600, 1440, 1280,
++    ] {
++        let h = (w * ph / pw) & !1;
++        try_add(w, h);
++    }
++    modes
++}
++
+ /// A display mode: pixels each way and a refresh rate, and the scale of the host screen that
+ /// shows it.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+index 82db44a11..5e73dddf0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -534,24 +534,7 @@ const TRANSLATOR_STRUCTURE_MOST: usize = 300;
+ /// error's detail, a metadata key), which can quote the guest's names. The debug prints each
+ /// string quoted, its own quotes escaped. At most [`TRANSLATOR_STRUCTURE_MOST`] characters.
+ fn translator_structure(error: &metal2vulkan::error::Error) -> String {
+-    let debug = format!("{error:?}");
+-    let mut said = String::with_capacity(debug.len());
+-    let (mut quoted, mut escaped) = (false, false);
+-    for c in debug.chars() {
+-        if quoted {
+-            match (escaped, c) {
+-                (true, _) => escaped = false,
+-                (false, '\\') => escaped = true,
+-                (false, '"') => quoted = false,
+-                (false, _) => {}
+-            }
+-        } else if c == '"' {
+-            quoted = true;
+-            said.push('_');
+-        } else {
+-            said.push(c);
+-        }
+-    }
++    let mut said = format!("{error:?}");
+     if let Some((at, _)) = said.char_indices().nth(TRANSLATOR_STRUCTURE_MOST) {
+         said.truncate(at);
+         said.push('…');
+diff --git a/crates/reims-vgpu-vulkan/src/swapchain.rs b/crates/reims-vgpu-vulkan/src/swapchain.rs
+index 1d6af478e..b660f0909 100644
+--- a/crates/reims-vgpu-vulkan/src/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/swapchain.rs
+@@ -370,11 +370,14 @@ pub(crate) fn take_image(
+ ) -> Result<(u32, bool), vk::Result> {
+     let mut calls = 0;
+     loop {
+-        let taken = take(TAKE_NS);
++        let taken = take(0);
+         calls += 1;
+         match taken {
+             Err(vk::Result::TIMEOUT | vk::Result::NOT_READY)
+-                if calls < WAIT_NS / TAKE_NS && elapsed() < WAIT_NS => {}
++                if calls < WAIT_NS / TAKE_NS && elapsed() < WAIT_NS =>
++            {
++                std::thread::sleep(std::time::Duration::from_nanos(TAKE_NS));
++            }
+             taken => return taken,
+         }
+     }
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs b/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
+index 6f70e07e8..a8f4648e8 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
+@@ -303,7 +303,7 @@ fn list_screens() -> Vec<HostScreen> {
+             };
+             // SAFETY: as above.
+             unsafe { SDL_GetDisplayBounds(id, &mut bounds) };
+-            Some((id != primary, (bounds.y, bounds.x), screen))
++            Some((id != primary, (bounds.x, bounds.y), screen))
+         })
+         .collect();
+     screens.sort_by_key(|&(other, at, _)| (other, at));
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 1d7d07836..a8e5bf787 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5287,11 +5287,14 @@ impl Screen for WindowScreen {
+             |d| d.pixels,
+         ));
+         let clamp = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
++        // Always report at least 2x (240 in 120ths) Retina pixel density on Windows/desktop hosts
++        // so macOS unlocks full HiDPI scaled resolution options on every monitor independently.
++        let scale_120ths = drawn.map_or(240, |d| scale_in_120ths(d.scale).max(240));
+         Mode {
+             width: clamp(width),
+             height: clamp(height),
+             refresh_mhz: self.refresh_mhz,
+-            scale_120ths: drawn.map_or(0, |d| scale_in_120ths(d.scale)),
++            scale_120ths,
+         }
+     }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 9dd3e902c..40824fb5a 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -900,7 +900,9 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         if let Some((surface, view, hold)) = self.presented.shown() {
+             let (from, to) = (surface.pixel_format(), texture.pixel_format());
+             self.presented.seen_format(from, to);
+-            let copied = BGRA8_FORMATS.contains(&from) && BGRA8_FORMATS.contains(&to);
++            let same_size =
++                surface.width() == region.width && surface.height() == region.height;
++            let copied = same_size && BGRA8_FORMATS.contains(&from) && BGRA8_FORMATS.contains(&to);
+             let drawn = if color.is_none() && copied {
+                 self.encode_surface(&surface, texture, region)
+             } else {
