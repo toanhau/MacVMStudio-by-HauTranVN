@@ -72,17 +72,17 @@ namespace MacVMStudioSetup
 
     internal static class Theme
     {
-        public static readonly Color Bg = Color.FromArgb(20, 20, 23);
-        public static readonly Color Header = Color.FromArgb(28, 28, 33);
-        public static readonly Color Card = Color.FromArgb(32, 32, 38);
-        public static readonly Color Border = Color.FromArgb(52, 52, 62);
-        public static readonly Color Blue = Color.FromArgb(10, 132, 255);
-        public static readonly Color Indigo = Color.FromArgb(94, 92, 230);
-        public static readonly Color Green = Color.FromArgb(48, 209, 88);
-        public static readonly Color Amber = Color.FromArgb(255, 159, 10);
-        public static readonly Color Red = Color.FromArgb(255, 69, 58);
-        public static readonly Color Text = Color.FromArgb(245, 245, 247);
-        public static readonly Color Muted = Color.FromArgb(166, 166, 176);
+        public static readonly Color Bg = Color.FromArgb(16, 17, 21);
+        public static readonly Color Header = Color.FromArgb(21, 22, 27);
+        public static readonly Color Card = Color.FromArgb(24, 26, 32);
+        public static readonly Color Border = Color.FromArgb(40, 44, 56);
+        public static readonly Color Blue = Color.FromArgb(28, 126, 255);
+        public static readonly Color Indigo = Color.FromArgb(98, 96, 234);
+        public static readonly Color Green = Color.FromArgb(46, 209, 102);
+        public static readonly Color Amber = Color.FromArgb(255, 169, 36);
+        public static readonly Color Red = Color.FromArgb(245, 76, 70);
+        public static readonly Color Text = Color.FromArgb(238, 241, 248);
+        public static readonly Color Muted = Color.FromArgb(146, 154, 172);
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -283,7 +283,7 @@ namespace MacVMStudioSetup
     public static class InstallerCore
     {
         public const string AppDisplayName = "MacVMStudio by HauTranVN";
-        public const string AppVersion = "2.3";
+        public const string AppVersion = "2.3.1";
         public const string Magic = "MVMSFX23";
 
         [DllImport("WinHvPlatform.dll")]
@@ -301,6 +301,10 @@ namespace MacVMStudioSetup
             catch { return false; }
         }
 
+        // v2.3.1: 1 = the hypervisor REALLY runs (WHPX API, what QEMU needs);
+        //         3 = feature installed but the hypervisor is not running (restart / VT-x in BIOS / bcdedit Off);
+        //         otherwise the WMI InstallState (2 = not installed).
+        public const int WhpxInstalledNotRunning = 3;
         public static int GetWhpxState()
         {
             if (IsWhpxActiveFast()) return 1;
@@ -309,7 +313,10 @@ namespace MacVMStudioSetup
                 using (var s = new ManagementObjectSearcher("SELECT InstallState FROM Win32_OptionalFeature WHERE Name='HypervisorPlatform'"))
                 {
                     foreach (ManagementObject o in s.Get())
-                        return Convert.ToInt32(o["InstallState"] ?? 2);
+                    {
+                        int st = Convert.ToInt32(o["InstallState"] ?? 2);
+                        return st == 1 ? WhpxInstalledNotRunning : st;
+                    }
                 }
             }
             catch { }
@@ -518,7 +525,10 @@ namespace MacVMStudioSetup
             }
 
             onProgress(93, tr("[5/5] Đang kiểm tra Windows Hypervisor Platform (WHPX)...", "[5/5] Checking Windows Hypervisor Platform (WHPX)..."));
-            whpxEnabledNow = (GetWhpxState() == 1);
+            int whpxSt = GetWhpxState();
+            whpxEnabledNow = (whpxSt == 1);
+            // v2.3.1: installed but not running = a restart is still needed (v2.3 said "ready" here and QEMU crashed)
+            if (whpxSt == WhpxInstalledNotRunning) rebootRecommended = true;
             if (!whpxEnabledNow && enableWhpx && !isTest)
             {
                 onProgress(95, tr("[5/5] Đang bật WHPX (vui lòng xác nhận cửa sổ Admin/UAC)...", "[5/5] Enabling WHPX (please approve the Admin/UAC prompt)..."));
@@ -527,9 +537,11 @@ namespace MacVMStudioSetup
                     var psi = new ProcessStartInfo
                     {
                         FileName = "powershell.exe",
-                        Arguments = "-NoProfile -Command \"Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart\"",
+                        // v2.3.1: also make sure the hypervisor is allowed to start (hypervisorlaunchtype = auto)
+                        Arguments = "-NoProfile -Command \"Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart; bcdedit /set hypervisorlaunchtype auto\"",
                         Verb = "RunAs",
-                        UseShellExecute = true
+                        UseShellExecute = true,
+                        WindowStyle = ProcessWindowStyle.Hidden
                     };
                     using (var p = Process.Start(psi))
                     {
@@ -538,8 +550,8 @@ namespace MacVMStudioSetup
                             p.WaitForExit();
                             if (p.ExitCode == 0)
                             {
-                                whpxEnabledNow = true;
-                                rebootRecommended = true;
+                                whpxEnabledNow = IsWhpxActiveFast();
+                                rebootRecommended = !whpxEnabledNow;
                             }
                         }
                     }
@@ -621,7 +633,7 @@ namespace MacVMStudioSetup
         private DarkProgress _prog;
         private Label _lblSub, _lblDesc, _lblStatus, _lblWhpxBadge;
         private TextBox _txtLog;
-        private bool _done, _installing, _whpxOn, _rebootRec, _isEn;
+        private bool _done, _installing, _whpxOn, _whpxPending, _rebootRec, _isEn;
         private string _installedExe;
 
         public SetupForm(bool startEnglish = false)
@@ -715,7 +727,12 @@ namespace MacVMStudioSetup
             {
                 Shown += (s, e) => Task.Run(() =>
                 {
-                    if (InstallerCore.GetWhpxState() == 1)
+                    int st = InstallerCore.GetWhpxState();
+                    if (st == InstallerCore.WhpxInstalledNotRunning)
+                    {
+                        try { BeginInvoke(new Action(() => { _whpxPending = true; ApplyLanguage(); })); } catch { }
+                    }
+                    if (st == 1)
                     {
                         try
                         {
@@ -794,8 +811,8 @@ namespace MacVMStudioSetup
         {
             Text = InstallerCore.AppDisplayName + Tr(" — Trình cài đặt (v", " — Installer (v") + InstallerCore.AppVersion + ")";
             _lblSub.Text = Tr(
-                "Phiên bản v2.3 · Bộ cài Offline đầy đủ bản vá (Nhập file macOS offline · Thanh tiến trình trực tiếp)",
-                "Version 2.3 · Offline Installer with All Patches (Local macOS Image Import · Live Progress Monitor)");
+                "Phiên bản v2.3.1 · Bộ cài Offline đầy đủ bản vá (Nhập file macOS offline · Thanh tiến trình trực tiếp)",
+                "Version 2.3.1 · Offline Installer with All Patches (Local macOS Image Import · Live Progress Monitor)");
 
             // Update VN / EN toggle visuals
             _btnLangVi.Fill = !_isEn ? Theme.Blue : Color.FromArgb(38, 38, 46);
@@ -822,10 +839,13 @@ namespace MacVMStudioSetup
 
             _lblWhpxBadge.ForeColor = _whpxOn ? Theme.Green : Theme.Amber;
             _lblWhpxBadge.Text = _whpxOn
-                ? Tr("● Windows Hypervisor Platform (WHPX): ĐÃ BẬT sẵn — sẵn sàng chạy macOS ngay!",
-                     "● Windows Hypervisor Platform (WHPX): ENABLED — ready to run macOS right away!")
-                : Tr("● Windows Hypervisor Platform (WHPX): CHƯA BẬT — trình cài đặt sẽ tự bật giúp bạn (cần Restart 1 lần).",
-                     "● Windows Hypervisor Platform (WHPX): NOT ENABLED — installer will enable it (1 reboot needed).");
+                ? Tr("● Windows Hypervisor Platform (WHPX): ĐANG CHẠY — sẵn sàng chạy macOS ngay!",
+                     "● Windows Hypervisor Platform (WHPX): RUNNING — ready to run macOS right away!")
+                : _whpxPending
+                    ? Tr("● WHPX: ĐÃ CÀI nhưng CHƯA CHẠY — cần khởi động lại máy (nếu vẫn vậy: bật VT-x/SVM trong BIOS).",
+                         "● WHPX: INSTALLED but NOT RUNNING — restart Windows (if it stays so: enable VT-x/SVM in BIOS).")
+                    : Tr("● Windows Hypervisor Platform (WHPX): CHƯA BẬT — trình cài đặt sẽ tự bật giúp bạn (cần Restart 1 lần).",
+                         "● Windows Hypervisor Platform (WHPX): NOT ENABLED — installer will enable it (1 reboot needed).");
 
             _chkWhpx.Text = _whpxOn
                 ? Tr("Tự động bật Windows Hypervisor Platform (WHPX) — đã bật sẵn, không cần chạy lại",

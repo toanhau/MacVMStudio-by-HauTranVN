@@ -1,4 +1,4 @@
-<#
+﻿<#
   MacVMStudio by HauTranVN - Engine Helper v2.2
   Ho tro Native Windows (WHPX + steelbrain/reims-vgpu Metal 3 -> Vulkan 1.4 + SDL3 Window)
   Dung:
@@ -57,10 +57,24 @@ foreach ($k in 'Mode','VmName','Cores','Ram','Disk','Resolution','MacOS','GpuFil
   if ($PSBoundParameters.ContainsKey($k)) { $cfg.$k = (Get-Variable $k).Value }
 }
 
+# v2.3.1: 1 = the hypervisor REALLY runs (WHPX API, what QEMU checks); 3 = installed but not running
+# (restart needed / VT-x off in BIOS / hypervisorlaunchtype Off); 2 = not installed.
+function Test-WhpxApi {
+  try {
+    if (-not ('MacVM.Whpx' -as [type])) {
+      Add-Type -Namespace MacVM -Name Whpx -MemberDefinition '[DllImport("WinHvPlatform.dll")] public static extern int WHvGetCapability(int code, out long buf, uint size, out uint written);' -ErrorAction Stop
+    }
+    $v = [long]0; $w = [uint32]0
+    $hr = [MacVM.Whpx]::WHvGetCapability(0, [ref]$v, 8, [ref]$w)
+    return ($hr -eq 0 -and ($v -band 1) -ne 0)
+  } catch { return $false }
+}
 function Get-WhpxState {
+  if (Test-WhpxApi) { return 1 }
   $f = Get-CimInstance Win32_OptionalFeature -Filter "Name='HypervisorPlatform'" -ErrorAction SilentlyContinue
   if ($null -eq $f) { return 0 }
-  return [int]$f.InstallState # 1 = Enabled, 2 = Disabled
+  if ([int]$f.InstallState -eq 1) { return 3 }
+  return [int]$f.InstallState
 }
 
 function Enable-Whpx {
@@ -179,8 +193,11 @@ function Invoke-Native([string]$action) {
     else { Write-Host "=== KIỂM TRA WINDOWS HYPERVISOR PLATFORM (WHPX) ===" -ForegroundColor Cyan }
     $st = Get-WhpxState
     if ($st -eq 1) {
-      if ($isEn) { Write-Host "WHPX: ENABLED (InstallState = 1)" -ForegroundColor Green }
-      else { Write-Host "WHPX: ĐÃ BẬT (InstallState = 1)" -ForegroundColor Green }
+      if ($isEn) { Write-Host "WHPX: RUNNING (WHvGetCapability OK)" -ForegroundColor Green }
+      else { Write-Host "WHPX: ĐANG CHẠY (WHvGetCapability OK)" -ForegroundColor Green }
+    } elseif ($st -eq 3) {
+      if ($isEn) { Write-Host "WHPX: INSTALLED BUT NOT RUNNING -> restart Windows; if it stays so enable VT-x/SVM in BIOS or run (Admin) bcdedit /set hypervisorlaunchtype auto" -ForegroundColor Yellow }
+      else { Write-Host "WHPX: ĐÃ CÀI NHƯNG CHƯA CHẠY -> khởi động lại máy; nếu vẫn vậy bật VT-x/SVM trong BIOS hoặc chạy (Admin) bcdedit /set hypervisorlaunchtype auto" -ForegroundColor Yellow }
     } else {
       if ($isEn) { Write-Host "WHPX: DISABLED (InstallState = $st) -> Click '1. Enable WHPX' and restart PC" -ForegroundColor Yellow }
       else { Write-Host "WHPX: CHƯA BẬT (InstallState = $st) -> Bấm '1. Bật WHPX' và khởi động lại máy" -ForegroundColor Yellow }
@@ -227,7 +244,7 @@ function Invoke-Native([string]$action) {
       Set-PCoreAffinity
     }
     'stop'  { & $ReimsCtl stop $cfg.VmName }
-    'eject' { & $ReimsCtl eject $cfg.VmName }
+    'eject' { & $ReimsCtl eject $cfg.VmName; if ($LASTEXITCODE -eq 0) { & $ReimsCtl set $cfg.VmName --network true } }
     'tui'   { & $ReimsCtl }
   }
 }

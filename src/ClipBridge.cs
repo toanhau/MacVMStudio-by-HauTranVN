@@ -20,7 +20,7 @@ public static class ClipBridge
     public static Action<string> Log = s => { };
     public static Action<string, string> LogBilingual;
     public static int Port = 18765;
-    public static long MaxFilesBytes = 16L << 30; // 16 GB moi lan copy
+    public static long MaxFilesBytes = 4L << 30; // v2.3.1: 4 GB moi lan copy (truoc: 16 GB, de day o %TEMP%); lon hon thi dung C:\MacVM-Share
 
     static void EmitLog(string vi, string en)
     {
@@ -32,6 +32,8 @@ public static class ClipBridge
 
     static readonly string Cache = Path.Combine(Path.GetTempPath(), "MacVMClip");
     static readonly object Lk = new object();
+    // v2.3.1: zipping has its own lock, so /c2/state (and the Mac agent) never waits behind a big zip
+    static readonly object ZipLk = new object();
     static uint _ownSeq = 0xFFFFFFFF;   // seq do chinh minh dat tu Mac -> Mac bo qua
     static uint _kindSeq = 0xFFFFFFFF; static string _kind = "none";
     static uint _zipSeq = 0xFFFFFFFF; static string _zipPath;
@@ -44,6 +46,24 @@ public static class ClipBridge
         t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
         if (err != null) throw err;
         return r;
+    }
+
+    // v2.3.1 (B1): chi nhan request tu macOS (curl, Host 10.0.2.2) hoac trang Drop cung goc;
+    // tu choi trang web la tren trinh duyet Windows (Origin/Sec-Fetch-Site khac) va DNS rebinding (Host la).
+    public static bool IsTrustedRequest(HttpListenerRequest req, int port)
+    {
+        string host = (req.Headers["Host"] ?? "").Trim().ToLowerInvariant();
+        string sp = ":" + port;
+        if (host != "10.0.2.2" + sp && host != "127.0.0.1" + sp && host != "localhost" + sp) return false;
+        string origin = req.Headers["Origin"];
+        if (!string.IsNullOrEmpty(origin))
+        {
+            string o = origin.Trim().TrimEnd('/').ToLowerInvariant();
+            if (o != "http://10.0.2.2" + sp && o != "http://127.0.0.1" + sp && o != "http://localhost" + sp) return false;
+        }
+        string site = req.Headers["Sec-Fetch-Site"];
+        if (!string.IsNullOrEmpty(site) && site != "same-origin" && site != "none") return false;
+        return true;
     }
 
     // Tra ve true neu da xu ly request
@@ -152,7 +172,7 @@ public static class ClipBridge
     {
         uint seq = GetClipboardSequenceNumber();
         string zip;
-        lock (Lk)
+        lock (ZipLk)
         {
             if (seq != _zipSeq || _zipPath == null || !File.Exists(_zipPath))
             {

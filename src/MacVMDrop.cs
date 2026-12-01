@@ -42,6 +42,7 @@ class MacVMDrop {
     static void Handle(HttpListenerContext ctx) {
         var req = ctx.Request; var res = ctx.Response;
         try {
+            if (!ClipBridge.IsTrustedRequest(req, Port)) { res.StatusCode = 403; Send(res, "forbidden", "text/plain"); return; }
             if (ClipBridge.Handle(ctx)) return;
             string p = req.Url.AbsolutePath;
             if (p == "/" ) Send(res, Page(), "text/html; charset=utf-8");

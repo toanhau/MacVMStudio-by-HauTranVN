@@ -1,0 +1,31 @@
+﻿CÀI macOS BẰNG BỘ CÀI FULL OFFLINE (13–20 GB) — HƯỚNG DẪN NGẮN GỌN
+===================================================================
+
+LƯU Ý QUAN TRỌNG:
+- Chọn ổ đĩa nào (D:, E:...) ở bước Tạo VM thì cả máy ảo lẫn bộ cài
+  Full Offline (13–20 GB) đều tải thẳng về ổ đó (vd: D:\MacVM-Installers),
+  KHÔNG tốn dung lượng ổ C.
+- KHÔNG bấm "Reinstall macOS" trong màn hình Recovery (nút đó bỏ qua bộ
+  cài offline và luôn tải lại từ Apple).
+- App tự tắt mạng VM lúc cài offline và tự bật lại khi xong — không cần
+  gõ lệnh chỉnh mạng.
+
+4 BƯỚC CÀI:
+  1. Bấm "▶ Khởi động macOS" → chọn ngôn ngữ → mở "Disk Utility".
+  2. Chọn ổ "QEMU HARDDISK Media" LỚN NHẤT → Erase:
+       Name: Macintosh HD   |   Format: APFS
+     → bấm Erase → thoát Disk Utility.
+  3. Mở menu trên cùng: Utilities → Terminal (chỉ mở, KHÔNG gõ gì).
+     Quay ra MacVM Studio, bấm nút vàng "⌨ 4. Gõ lệnh cài Offline" → OK.
+     App tự gõ lệnh (~4 giây): sh /Volumes/MACVM_SETUP/install-offline.sh
+  4. Chờ Terminal chạy 3 bước (1/3 Giải nén app → 2/3 Chép gói cài vài
+     phút → 3/3 Chạy trình cài). Sau đó máy ảo tự khởi động lại và cài
+     macOS. Đừng tắt VM giữa chừng.
+
+XỬ LÝ NHANH NẾU BÁO LỖI TRONG TERMINAL:
+- "LOI: chua Erase o dia" → Erase lại ổ lớn nhất thành APFS tên
+  "Macintosh HD", rồi bấm lại nút "⌨ 4. Gõ lệnh cài Offline".
+- "LOI: khong thay /Volumes/Installer/InstallAssistant.pkg" → VM đang
+  dùng bản Online Recovery (bắt buộc mạng). Muốn cài offline: bấm
+  "♻ Cài lại macOS" và chọn "2. Tải Full Offline".
+- "LOI: chep that bai" → ổ ảo không đủ chỗ, cài lại với ổ lớn hơn.

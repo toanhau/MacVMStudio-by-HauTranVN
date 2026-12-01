@@ -1,6 +1,6 @@
 ﻿APP_NAME=MacVMStudio by HauTranVN
-VERSION=2.3
-BUILD_DATE=2026-11-28
+VERSION=2.3.1
+BUILD_DATE=2026-12-01
 QEMU_BUILD=20261128-macvm-v2.3
 QEMU_SHA256=75F69D08028D478F13F517984626CC8C9A763E62C3D56BD5FB0E67374E2C82DA
-PATCHES=blender-f32-metal2vulkan,hidpi-retina-modes,mouse-capture-fix,vulkan-swapchain-smooth,single-display-only,real-cpu-smbios,clipbridge-tools,offline-image-import,live-progress-monitor
+PATCHES=blender-f32-metal2vulkan,hidpi-retina-modes,mouse-capture-fix,vulkan-swapchain-smooth,single-display-only,real-cpu-smbios,clipbridge-tools,offline-image-import,live-progress-monitor,exfat-any-drive

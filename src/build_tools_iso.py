@@ -17,6 +17,7 @@ for short, name, src in [
     ("INSTALL.COMMAND", "Cài MacVM Tools.command", "install.command"),
     ("UNINST.COMMAND", "Gỡ MacVM Tools.command", "uninstall.command"),
     ("BOOTSTRA.SH", "bootstrap.sh", "bootstrap.sh"),
+    ("OFFLINE.SH", "install-offline.sh", "install-offline.sh"),
 ]:
     add(short, name, (root / "guest" / src).read_bytes().replace(b"\r\n", b"\n"), 0o100755)
 

@@ -1,0 +1,115 @@
+diff --git a/crates/reims-ctl/src/copy/windows.rs b/crates/reims-ctl/src/copy/windows.rs
+index 1f5138b88..d5b8ceb3f 100644
+--- a/crates/reims-ctl/src/copy/windows.rs
++++ b/crates/reims-ctl/src/copy/windows.rs
+@@ -46,14 +46,23 @@ fn control<I, O>(f: &File, code: u32, input: Option<&I>, output: &mut [O]) -> io
+     }
+ }
+ 
+-/// `dst`, made empty and sparse, so the blocks a full copy leaves unwritten are holes.
++/// `dst`, made empty and sparse when the volume supports sparse files (NTFS/ReFS), so the blocks
++/// a full copy leaves unwritten are holes. On exFAT / FAT volumes `FSCTL_SET_SPARSE` returns
++/// ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED; keep the file normal so copying there still
++/// works.
+ pub(super) fn create(_from: &File, dst: &Path) -> io::Result<File> {
+     let f = OpenOptions::new()
+         .write(true)
+         .create(true)
+         .truncate(true)
+         .open(dst)?;
+-    set_sparse(&f)?;
++    if let Err(e) = set_sparse(&f)
++        && !e
++            .raw_os_error()
++            .is_some_and(|code| UNSUPPORTED.contains(&code))
++    {
++        return Err(e);
++    }
+     Ok(f)
+ }
+ 
+diff --git a/crates/reims-ctl/src/os/unix.rs b/crates/reims-ctl/src/os/unix.rs
+index 4da717e47..e3ba51789 100644
+--- a/crates/reims-ctl/src/os/unix.rs
++++ b/crates/reims-ctl/src/os/unix.rs
+@@ -419,6 +419,12 @@ pub fn same_file_system(a: &Path, b: &Path) -> bool {
+     }
+ }
+ 
++/// Whether `dir` sits on a file system that supports Unix domain sockets (always true on Unix;
++/// Windows checks FILE_SUPPORTS_REPARSE_POINTS so exFAT VMs put QMP in the runtime directory).
++pub fn supports_unix_socket(_dir: &Path) -> bool {
++    true
++}
++
+ /// Whether another process holds the file `p` open so that it can be neither deleted nor
+ /// replaced: never here, where a file's name is removed or replaced while processes hold it
+ /// open, and they keep the file they opened.
+diff --git a/crates/reims-ctl/src/os/windows.rs b/crates/reims-ctl/src/os/windows.rs
+index f6d6e6a8a..2e3be9f32 100644
+--- a/crates/reims-ctl/src/os/windows.rs
++++ b/crates/reims-ctl/src/os/windows.rs
+@@ -1063,6 +1063,50 @@ pub fn same_file_system(a: &Path, b: &Path) -> bool {
+     matches!((volume(a), volume(b)), (Some(x), Some(y)) if x == y)
+ }
+ 
++/// Whether `dir` sits on a volume that supports AF_UNIX sockets. On Windows, AF_UNIX sockets
++/// are NTFS/ReFS reparse points (IO_REPARSE_TAG_AF_UNIX); volumes without
++/// FILE_SUPPORTS_REPARSE_POINTS (such as exFAT or FAT32) reject `bind()` on a socket path, so
++/// QMP sockets for VMs there must live in the runtime directory on the system NTFS volume.
++/// Returns `true` when the volume cannot be queried (e.g. synthetic test paths).
++pub fn supports_unix_socket(dir: &Path) -> bool {
++    use std::os::windows::ffi::OsStrExt;
++    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
++    const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x0000_0080;
++
++    let mut cur = Some(dir);
++    let existing = loop {
++        match cur {
++            Some(p) if p.exists() => break p,
++            Some(p) => cur = p.parent(),
++            None => return true,
++        }
++    };
++    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain([0]).collect();
++    let mut root = vec![0u16; 1024];
++    // SAFETY: wide is NUL-terminated, and root holds its length in UTF-16 units.
++    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
++        return true;
++    }
++    let mut flags = 0u32;
++    // SAFETY: root is NUL-terminated (filled by GetVolumePathNameW), and optional buffers are null.
++    let ok = unsafe {
++        GetVolumeInformationW(
++            root.as_ptr(),
++            std::ptr::null_mut(),
++            0,
++            std::ptr::null_mut(),
++            std::ptr::null_mut(),
++            &mut flags,
++            std::ptr::null_mut(),
++            0,
++        )
++    } != 0;
++    if !ok {
++        return true;
++    }
++    (flags & FILE_SUPPORTS_REPARSE_POINTS) != 0
++}
++
+ /// Whether another process holds the file `p` open so that it can be neither deleted nor
+ /// replaced: opened without FILE_SHARE_DELETE, as QEMU opens a drive's file
+ /// (block/file-win32.c), so that an open of it for delete access fails with a sharing violation.
+diff --git a/crates/reims-ctl/src/vm.rs b/crates/reims-ctl/src/vm.rs
+index e8b8e92ad..3613f8865 100644
+--- a/crates/reims-ctl/src/vm.rs
++++ b/crates/reims-ctl/src/vm.rs
+@@ -1026,7 +1026,7 @@ const SOCKET_PATH_MAX: usize = 103;
+ /// found.
+ pub fn qmp_socket_in(dir: &Path, name: &str, runtime: &Path, short: &Path) -> PathBuf {
+     let own = dir.join("qmp.sock");
+-    if own.as_os_str().len() < 100 {
++    if own.as_os_str().len() < 100 && crate::os::supports_unix_socket(dir) {
+         return own;
+     }
+     let named = runtime.join(format!("{name}.qmp"));

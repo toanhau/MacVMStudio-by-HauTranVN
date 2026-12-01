@@ -1,69 +1,52 @@
-﻿=====================================================================
-  MacVMStudio by HauTranVN (v2.3 - Offline Full Patch Edition)
-  Huong dan nhanh (VN) / Quick Start Guide (EN)
+=====================================================================
+  MacVMStudio by HauTranVN (v2.3.1) — Huong dan nhanh / Quick Start
 =====================================================================
 
 [TIENG VIET]
-Ben trong goi Zip nay gom:
+Trong goi Zip nay gom:
   1. MacVMStudio by HauTranVN Setup.exe
-     -> Bo cai dat offline da tich hop san Engine Reims-vGPU + QEMU
-        da va loi (Blender/C4D Metal 3, HiDPI Retina, sua chuot,
-        chong dung cong sata.4 -> sata.5). Co nut doi ngon ngu VN/EN.
-  2. Huong-dan-cai-dat-va-su-dung-MacVMStudio-by-HauTranVN.pdf
-     -> Tai lieu huong dan chi tiet 6 trang (Tieng Viet, co anh chup).
-  3. MacVMStudio-by-HauTranVN-User-Guide-EN.pdf
-     -> Tai lieu huong dan chi tiet 6 trang (Tieng Anh, co anh chup).
+     -> Bo cai dat day du (gom san app + Engine Reims-vGPU/QEMU da va).
+  2. Huong-dan-cai-dat-va-su-dung-MacVMStudio-by-HauTranVN.pdf (3 trang, ngan gon)
+  3. MacVMStudio-by-HauTranVN-User-Guide-EN.pdf (3 trang, Tieng Anh)
+  4. HUONG-DAN-CAI-OFFLINE.txt -> huong dan ngan cai ban Full Offline.
+  5. kiem-tra-whpx.ps1 / sua-vm-toml.ps1 -> cong cu kiem tra WHPX & sua vm.toml.
 
-Diem moi o ban v2.3:
-  - Ho tro chon 4 nguon cai macOS khi bam "3. Tao VM & Tai macOS":
-    (1) Recovery Online (~1 GB)
-    (2) Tai Full Offline Installer tren Windows (13-20 GB, co Resume)
-    (3) Chon file bo cai co san (.dmg zlib / .img / .iso)
-    (4) Nhap o dia macOS da cai san (.qcow2 / .img -> vao thang Desktop)
-  - Thanh ProgressBar + Live Monitor doc truc tiep % tai/convert/copy
-    va theo doi disk.qcow2 (+MB/s), CPU%, I/O + nhip tim trong log
-    khi dang cai macOS Recovery de chac chan khong bi treo.
-
-Thu tu cai dat nhanh:
-  Buoc 1: Chay "MacVMStudio by HauTranVN Setup.exe" -> bam "Cai dat ngay"
-          (Neu may moi vua bat WHPX lan dau -> Khoi dong lai Windows 1 lan).
-  Buoc 2: Mo "MacVMStudio by HauTranVN" -> bam "3. Tao VM & Tai macOS"
-          -> chon tai truc tiep hoac chon file macOS co san.
-  Buoc 3: Bam "Khoi dong macOS" -> cai macOS (hoac vao thang Desktop neu
-          nhap o dia .qcow2). Xong vao tab Tinh chinh Nang cao bam
-          "Thao dia cai (Eject)" de mo toc do NVMe & tu bat lai mang.
-  Buoc 4: Trong macOS mo dia MACVM_SETUP ngoai Desktop -> bam dup
-          "Install MacVM Tools.terminal" de copy/paste 2 chieu.
+Cai dat nhanh (4 buoc):
+  Buoc 1: Chay Setup.exe -> bam Cai dat. Mo app, neu den WHPX chua xanh
+          thi bam "1. Bat WHPX (Admin)" -> Khoi dong lai Windows.
+  Buoc 2: Bam "3. Tao VM & Tai macOS" -> chon Online (~1 GB), Full Offline
+          (13-20 GB), hoac file co san -> chon o dia NTFS / exFAT (D:, E:, o roi...).
+          Ca may ao lan bo cai tai moi deu luu thang ve o ban chon (khong dung FAT32).
+  Buoc 3: Bam "Khoi dong macOS" -> Disk Utility -> Erase o "QEMU HARDDISK
+          Media" lon nhat thanh APFS ten "Macintosh HD" -> thoat Disk Utility.
+          - Ban Online: bam "Reinstall macOS" (can mang).
+          - Ban Full Offline / file Offline: KHONG bam "Reinstall macOS"!
+            Mo Utilities -> Terminal, quay ra app bam nut vang
+            "4. Go lenh cai Offline" -> OK (app tu go trong ~4 giay).
+  Buoc 4: Cai xong vao Desktop -> app tu thao dia cai & bat lai mang.
+          Mo dia MACVM_SETUP -> nhap dup "Install MacVM Tools.terminal".
 
 ---------------------------------------------------------------------
 
 [ENGLISH]
-Files included in this package:
-  1. MacVMStudio by HauTranVN Setup.exe
-     -> Offline all-in-one installer bundling the pre-patched
-        Reims-vGPU + QEMU engine (VN/EN toggle included).
-  2. MacVMStudio-by-HauTranVN-User-Guide-EN.pdf
-     -> Complete 6-page illustrated English user guide.
-  3. Huong-dan-cai-dat-va-su-dung-MacVMStudio-by-HauTranVN.pdf
-     -> Complete 6-page illustrated Vietnamese user guide.
+Package contents:
+  1. MacVMStudio by HauTranVN Setup.exe (all-in-one app + patched engine)
+  2. MacVMStudio-by-HauTranVN-User-Guide-EN.pdf (concise 3-page guide)
+  3. Huong-dan-cai-dat-va-su-dung-MacVMStudio-by-HauTranVN.pdf (3-page VN)
+  4. HUONG-DAN-CAI-OFFLINE.txt, kiem-tra-whpx.ps1, sua-vm-toml.ps1
 
-What's new in v2.3:
-  - 4 macOS Install Sources in "3. Create VM & macOS":
-    (1) Online Recovery (~1 GB)
-    (2) Full Offline Download on Windows (13-20 GB, resumable & cached)
-    (3) Local Installer File (.dmg zlib / .img / .iso)
-    (4) Pre-installed macOS Disk (.qcow2 / .img -> instant Desktop)
-  - Live ProgressBar & Recovery Install Monitor showing exact % during
-    download/convert/copy and live disk.qcow2 growth, CPU%, I/O MB/s +
-    console heartbeats during macOS Recovery so it never looks frozen.
-
-Quick Start:
-  Step 1: Run "MacVMStudio by HauTranVN Setup.exe" -> switch to EN if
-          desired -> click "Install Now" (reboot once if WHPX was just enabled).
-  Step 2: Open "MacVMStudio by HauTranVN" -> click "3. Create VM & macOS"
-          -> download or browse for a local macOS installer/disk.
-  Step 3: Click "Start macOS" -> finish macOS setup -> click "Eject Installer"
-          in Advanced Tuning to unlock full NVMe speed & re-enable networking.
-  Step 4: Inside macOS, open MACVM_SETUP on Desktop and double-click
-          "Install MacVM Tools.terminal" for 2-way copy/paste & folder sync.
+Quick Start (4 steps):
+  Step 1: Run Setup.exe -> Install. Open app; if WHPX is not green,
+          click "1. Enable WHPX" and Restart Windows.
+  Step 2: Click "3. Create VM & macOS" -> pick Online (~1 GB), Full Offline
+          (13-20 GB), or a local file -> pick any NTFS / exFAT drive (D:, E:, USB SSD...).
+          Both the VM and downloaded installer save straight to that drive (not FAT32).
+  Step 3: Click "Start macOS" -> Disk Utility -> Erase the largest
+          "QEMU HARDDISK Media" as APFS named "Macintosh HD" -> quit.
+          - Online: click "Reinstall macOS" (network needed).
+          - Full Offline / local offline file: Do NOT click "Reinstall macOS"!
+            Open Utilities -> Terminal, then click the amber button
+            "4. Type offline install" in MacVMStudio -> OK (~4 sec).
+  Step 4: Once on Desktop (installer auto-ejects & network turns back on),
+          open MACVM_SETUP -> double-click "Install MacVM Tools.terminal".
 =====================================================================

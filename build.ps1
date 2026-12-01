@@ -1,4 +1,4 @@
-﻿<#
+<#
   MacVMStudio by HauTranVN - Build from Source
   Compiles MacVMStudio.exe, MacVMDrop.exe, and SetupStub.exe using the built-in
   Windows .NET Framework 4.x C# compiler (csc.exe) — no Visual Studio required.
@@ -35,7 +35,9 @@ Write-Host "[1/3] Building MacVMStudio.exe ..." -ForegroundColor Cyan
   /r:Microsoft.VisualBasic.dll `
   (Join-Path $Root 'src\MacVMStudio.cs') `
   (Join-Path $Root 'src\HostInfo.cs') `
-  (Join-Path $Root 'src\ClipBridge.cs')
+  (Join-Path $Root 'src\ClipBridge.cs') `
+  (Join-Path $Root 'src\Diagnostics.cs') `
+  (Join-Path $Root 'src\QmpTyper.cs')
 if ($LASTEXITCODE -ne 0) { throw "MacVMStudio.exe build failed" }
 
 Write-Host "[2/3] Building MacVMDrop.exe ..." -ForegroundColor Cyan
